@@ -1,0 +1,109 @@
+name: Import verified game blocks
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Existing public release draft ID
+        required: true
+        type: string
+      blocks:
+        description: JSON array of short-lived GitHub URLs, SHA-256 digests, and sizes
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify and import game blocks
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          token = os.environ["GH_TOKEN"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+              inputs = json.load(event)["inputs"]
+          release_id = inputs["release_id"]
+          if not release_id.isdecimal():
+              raise SystemExit("Invalid release ID.")
+
+          def github(endpoint, method="GET"):
+              request = urllib.request.Request(
+                  f"https://api.github.com/repos/{repository}/{endpoint}",
+                  headers={"Authorization": f"Bearer {token}", "User-Agent": "SanguineValePlaytest",
+                           "Accept": "application/vnd.github+json"},
+                  method=method,
+              )
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response) if method == "GET" else None
+
+          release = github(f"releases/{release_id}")
+          if not release["draft"] or not re.fullmatch(r"playtest-v\d+\.\d+\.\d+", release["tag_name"]):
+              raise SystemExit("Choose a draft playtest release.")
+          upload_url = release["upload_url"].split("{")[0]
+          if urllib.parse.urlsplit(upload_url).hostname != "uploads.github.com":
+              raise SystemExit("Unexpected GitHub upload host.")
+
+          assets = {}
+          for page in range(1, 11):
+              records = github(f"releases/{release_id}/assets?per_page=100&page={page}")
+              assets.update({asset["name"]: asset for asset in records})
+              if len(records) < 100:
+                  break
+
+          with tempfile.TemporaryDirectory() as folder:
+              for block in json.loads(inputs["blocks"]):
+                  digest, url, size = block["sha256"], block["url"], block["bytes"]
+                  origin = urllib.parse.urlsplit(url)
+                  if (not re.fullmatch(r"[0-9a-f]{64}", digest)
+                      or not 0 < size <= 536_870_912
+                      or origin.scheme != "https" or origin.netloc != "release-assets.githubusercontent.com"):
+                      raise SystemExit("Invalid block metadata.")
+                  name = f"data-{digest}.bin"
+                  existing = assets.get(name)
+                  if existing:
+                      if (existing["state"], existing["size"], existing["digest"]) == ("uploaded", size, f"sha256:{digest}"):
+                          print(f"Already verified {name}", flush=True)
+                          continue
+                      if existing["state"] != "starter":
+                          raise SystemExit(f"Existing draft block did not match {name}.")
+                      github(f"releases/assets/{existing['id']}", method="DELETE")
+                  path = Path(folder) / name
+                  fetch = ["curl", "--fail", "--silent", "--retry", "2", "--max-time", "240",
+                           "--proto", "=https", "--max-filesize", str(size), "--output", str(path),
+                           "--", url]
+                  if subprocess.run(fetch, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                      raise SystemExit(f"Download failed for {name}.")
+                  with path.open("rb") as source:
+                      if path.stat().st_size != size or hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                          raise SystemExit(f"Source block did not verify for {name}.")
+                  post = ["curl", "--fail", "--silent", "--max-time", "240", "--request", "POST",
+                          "--header", f"Authorization: Bearer {token}",
+                          "--header", "Content-Type: application/octet-stream",
+                          "--data-binary", f"@{path}", "--", f"{upload_url}?name={name}"]
+                  uploaded = subprocess.run(post, capture_output=True)
+                  if uploaded.returncode:
+                      raise SystemExit(f"Upload failed for {name}.")
+                  result = json.loads(uploaded.stdout)
+                  if (result["state"], result["size"], result["digest"]) != ("uploaded", size, f"sha256:{digest}"):
+                      raise SystemExit(f"Uploaded block did not verify for {name}.")
+                  path.unlink()
+                  print(f"Imported {name}", flush=True)
+          PY
